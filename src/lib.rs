@@ -146,6 +146,7 @@ fn jittered(delay: Duration, jitter: bool) -> Duration {
 /// Sleeps for `delay`, returning `false` if shutdown fired first.
 async fn sleep_or_shutdown(delay: Duration, shutdown: &CancellationToken) -> bool {
     tokio::select! {
+        biased;
         _ = shutdown.cancelled() => false,
         _ = tokio::time::sleep(delay) => true,
     }
@@ -177,6 +178,7 @@ where
     let mut stats = Stats::default();
     loop {
         let output = tokio::select! {
+            biased;
             _ = shutdown.cancelled() => break,
             out = client
                 .receive_message()
@@ -268,5 +270,199 @@ mod tests {
             assert!(got >= Duration::from_secs(50) && got <= delay, "{got:?}");
         }
         assert_eq!(jittered(delay, false), delay);
+    }
+
+    #[tokio::test]
+    async fn run_deletes_only_accepted_messages() {
+        use std::sync::Mutex;
+
+        use aws_sdk_sqs::operation::delete_message::DeleteMessageOutput;
+        use aws_sdk_sqs::operation::receive_message::ReceiveMessageOutput;
+        use aws_smithy_mocks::{mock, mock_client, RuleMode};
+
+        let receive_messages = mock!(Client::receive_message).then_output(|| {
+            ReceiveMessageOutput::builder()
+                .messages(
+                    Message::builder()
+                        .message_id("m-1")
+                        .receipt_handle("r-1")
+                        .body("accept")
+                        .build(),
+                )
+                .messages(
+                    Message::builder()
+                        .message_id("m-2")
+                        .receipt_handle("r-2")
+                        .body("reject")
+                        .build(),
+                )
+                .build()
+        });
+        let delete_r1 = mock!(Client::delete_message)
+            .match_requests(|req| req.receipt_handle() == Some("r-1"))
+            .then_output(|| DeleteMessageOutput::builder().build());
+
+        let client = mock_client!(
+            aws_sdk_sqs,
+            RuleMode::Sequential,
+            &[&receive_messages, &delete_r1]
+        );
+
+        let shutdown = CancellationToken::new();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let errors_ref = Arc::clone(&errors);
+
+        let mut config = Config::new("https://example.com/queue");
+        config.min_interval = Duration::from_millis(1);
+        config.max_interval = Duration::from_millis(10);
+        config.jitter = false;
+        config.on_error = Some(Arc::new(move |err| {
+            errors_ref.lock().unwrap().push(err.to_string());
+        }));
+
+        let cancel = shutdown.clone();
+        let stats = run(
+            config,
+            client,
+            move |msg| {
+                let cancel = cancel.clone();
+                async move {
+                    if msg.body.as_deref() == Some("accept") {
+                        Ok(())
+                    } else {
+                        cancel.cancel();
+                        Err(std::io::Error::other("rejected").into())
+                    }
+                }
+            },
+            shutdown,
+        )
+        .await;
+
+        assert_eq!(delete_r1.num_calls(), 1);
+        assert_eq!(
+            stats,
+            Stats {
+                received: 2,
+                deleted: 1,
+                failed: 1,
+                empty_polls: 0,
+                receive_errors: 0,
+            }
+        );
+        let reported = errors.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        assert!(
+            reported[0].starts_with("handler failed:"),
+            "{}",
+            reported[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_counts_receive_errors() {
+        use std::sync::Mutex;
+
+        use aws_sdk_sqs::operation::receive_message::ReceiveMessageError;
+        use aws_sdk_sqs::types::error::QueueDoesNotExist;
+        use aws_smithy_mocks::{mock, mock_client, RuleMode};
+
+        let receive_err = mock!(Client::receive_message).then_error(|| {
+            ReceiveMessageError::QueueDoesNotExist(QueueDoesNotExist::builder().build())
+        });
+
+        let client = mock_client!(aws_sdk_sqs, RuleMode::Sequential, &[&receive_err]);
+
+        let shutdown = CancellationToken::new();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let errors_ref = Arc::clone(&errors);
+        let cancel = shutdown.clone();
+
+        let mut config = Config::new("https://example.com/queue");
+        config.min_interval = Duration::from_secs(60);
+        config.max_interval = Duration::from_secs(300);
+        config.jitter = false;
+        config.on_error = Some(Arc::new(move |err| {
+            errors_ref.lock().unwrap().push(err.to_string());
+            cancel.cancel();
+        }));
+
+        let stats = run(config, client, |_| async { Ok(()) }, shutdown).await;
+
+        assert_eq!(receive_err.num_calls(), 1);
+        assert_eq!(
+            stats,
+            Stats {
+                received: 0,
+                deleted: 0,
+                failed: 0,
+                empty_polls: 0,
+                receive_errors: 1,
+            }
+        );
+        let reported = errors.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        assert!(
+            reported[0].starts_with("receive failed:"),
+            "{}",
+            reported[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_counts_empty_polls_and_missing_receipt_handle() {
+        use std::sync::Mutex;
+
+        use aws_sdk_sqs::operation::receive_message::ReceiveMessageOutput;
+        use aws_smithy_mocks::{mock, mock_client, RuleMode};
+
+        let empty_receive =
+            mock!(Client::receive_message).then_output(|| ReceiveMessageOutput::builder().build());
+        let missing_handle = mock!(Client::receive_message).then_output(|| {
+            ReceiveMessageOutput::builder()
+                .messages(
+                    Message::builder()
+                        .message_id("m-no-handle")
+                        .body("hi")
+                        .build(),
+                )
+                .build()
+        });
+
+        let client = mock_client!(
+            aws_sdk_sqs,
+            RuleMode::Sequential,
+            &[&empty_receive, &missing_handle]
+        );
+
+        let shutdown = CancellationToken::new();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let errors_ref = Arc::clone(&errors);
+        let cancel = shutdown.clone();
+
+        let mut config = Config::new("https://example.com/queue");
+        config.min_interval = Duration::from_millis(1);
+        config.max_interval = Duration::from_millis(10);
+        config.jitter = false;
+        config.on_error = Some(Arc::new(move |err| {
+            errors_ref.lock().unwrap().push(err.to_string());
+            cancel.cancel();
+        }));
+
+        let stats = run(config, client, |_| async { Ok(()) }, shutdown).await;
+
+        assert_eq!(
+            stats,
+            Stats {
+                received: 1,
+                deleted: 0,
+                failed: 1,
+                empty_polls: 1,
+                receive_errors: 0,
+            }
+        );
+        let reported = errors.lock().unwrap();
+        assert_eq!(reported.len(), 1);
+        assert!(reported[0].contains("no receipt handle"), "{}", reported[0]);
     }
 }

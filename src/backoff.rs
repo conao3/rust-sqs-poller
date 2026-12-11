@@ -20,11 +20,15 @@ impl Backoff {
     ///
     /// # Panics
     ///
-    /// Panics if `min` is zero, if `max < min`, or if `multiplier < 1.0`.
+    /// Panics if `min` is zero, if `max < min`, or if `multiplier` is not
+    /// finite or is less than `1.0`.
     pub fn new(min: Duration, max: Duration, multiplier: f64) -> Self {
         assert!(!min.is_zero(), "min interval must be positive");
         assert!(max >= min, "max interval must be at least min");
-        assert!(multiplier >= 1.0, "multiplier must be at least 1.0");
+        assert!(
+            multiplier.is_finite() && multiplier >= 1.0,
+            "multiplier must be finite and at least 1.0"
+        );
         Self {
             min,
             max,
@@ -42,8 +46,8 @@ impl Backoff {
     /// delay for the next empty poll.
     pub fn on_empty(&mut self) -> Duration {
         let delay = self.current;
-        let grown = self.current.mul_f64(self.multiplier);
-        self.current = grown.min(self.max);
+        self.current = Duration::try_from_secs_f64(self.current.as_secs_f64() * self.multiplier)
+            .map_or(self.max, |d| d.min(self.max));
         delay
     }
 
@@ -109,5 +113,37 @@ mod tests {
         assert_eq!(b.on_empty(), Duration::from_millis(100));
         assert_eq!(b.on_empty(), Duration::from_millis(150));
         assert_eq!(b.on_empty(), Duration::from_millis(225));
+    }
+
+    #[test]
+    fn huge_multiplier_caps_at_max() {
+        let mut b = Backoff::new(Duration::from_secs(1), Duration::from_secs(300), 1e20);
+        assert_eq!(b.on_empty(), Duration::from_secs(1));
+        assert_eq!(b.on_empty(), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn huge_max_does_not_overflow() {
+        let max = Duration::MAX;
+        let start = Duration::from_secs(u64::MAX / 2 + 1);
+        let mut b = Backoff::new(start, max, 2.0);
+        assert_eq!(b.on_empty(), start);
+        assert_eq!(b.on_empty(), max);
+    }
+
+    #[test]
+    #[should_panic(expected = "multiplier")]
+    fn nan_multiplier_panics() {
+        Backoff::new(Duration::from_secs(1), Duration::from_secs(60), f64::NAN);
+    }
+
+    #[test]
+    #[should_panic(expected = "multiplier")]
+    fn infinite_multiplier_panics() {
+        Backoff::new(
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+            f64::INFINITY,
+        );
     }
 }

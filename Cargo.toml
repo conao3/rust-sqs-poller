@@ -24,5 +24,9 @@ reqwest = { version = "0.13", features = ["rustls"], default-features = false, o
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
 
+[dev-dependencies]
+aws-sdk-sqs = { version = "1", default-features = false, features = ["test-util"] }
+aws-smithy-mocks = "0.3"
+
 [profile.release]
 lto = true
