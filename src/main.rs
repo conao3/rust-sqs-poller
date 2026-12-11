@@ -80,7 +80,7 @@ fn json_escape(input: &str) -> String {
     out
 }
 
-fn print_message(message: &Message) -> HandlerResult {
+fn format_message(message: &Message) -> String {
     let mut line = String::from("{");
     line.push_str(&format!(
         "\"messageId\":\"{}\"",
@@ -106,6 +106,11 @@ fn print_message(message: &Message) -> HandlerResult {
         }
     }
     line.push_str("}}");
+    line
+}
+
+fn print_message(message: &Message) -> HandlerResult {
+    let line = format_message(message);
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     writeln!(lock, "{line}")?;
@@ -124,9 +129,15 @@ async fn run_command(command: &[String], message: &Message) -> HandlerResult {
         .stdin(std::process::Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
+        if let Err(err) = stdin
             .write_all(message.body.as_deref().unwrap_or_default().as_bytes())
-            .await?;
+            .await
+        {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                let _ = child.wait().await;
+                return Err(err.into());
+            }
+        }
     }
     let status = child.wait().await?;
     if status.success() {
@@ -154,16 +165,39 @@ async fn post_message(http: &reqwest::Client, endpoint: &str, message: &Message)
     }
 }
 
+fn parse_backoff_args(
+    min_interval_secs: f64,
+    max_interval_secs: f64,
+    multiplier: f64,
+) -> Option<(Duration, Duration, f64)> {
+    if !min_interval_secs.is_finite()
+        || !max_interval_secs.is_finite()
+        || !multiplier.is_finite()
+        || min_interval_secs <= 0.0
+        || max_interval_secs < min_interval_secs
+        || multiplier < 1.0
+    {
+        return None;
+    }
+    let min_interval = Duration::try_from_secs_f64(min_interval_secs).ok()?;
+    let max_interval = Duration::try_from_secs_f64(max_interval_secs).ok()?;
+    if min_interval.is_zero() || max_interval < min_interval {
+        return None;
+    }
+    Some((min_interval, max_interval, multiplier))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    if args.min_interval_secs <= 0.0
-        || args.max_interval_secs < args.min_interval_secs
-        || args.multiplier < 1.0
-    {
+    let Some((min_interval, max_interval, multiplier)) = parse_backoff_args(
+        args.min_interval_secs,
+        args.max_interval_secs,
+        args.multiplier,
+    ) else {
         eprintln!("error: need 0 < min-interval-secs <= max-interval-secs and multiplier >= 1.0");
         return ExitCode::from(2);
-    }
+    };
 
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(region) = &args.region {
@@ -176,9 +210,9 @@ async fn main() -> ExitCode {
     let client = aws_sdk_sqs::Client::new(&aws);
 
     let mut config = Config::new(args.queue_url.clone());
-    config.min_interval = Duration::from_secs_f64(args.min_interval_secs);
-    config.max_interval = Duration::from_secs_f64(args.max_interval_secs);
-    config.multiplier = args.multiplier;
+    config.min_interval = min_interval;
+    config.max_interval = max_interval;
+    config.multiplier = multiplier;
     config.wait_time_seconds = args.wait_time_seconds;
     config.max_messages = args.max_messages;
     config.jitter = !args.no_jitter;
@@ -253,4 +287,85 @@ async fn main() -> ExitCode {
         stats.received, stats.deleted, stats.failed, stats.empty_polls, stats.receive_errors
     );
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_escape_controls() {
+        assert_eq!(json_escape(r#"a"b\c"#), r#"a\"b\\c"#);
+        assert_eq!(json_escape("a\nb\rc\td"), r"a\nb\rc\td");
+        assert_eq!(json_escape("\x00\x08\x1f"), r"\u0000\u0008\u001f");
+        assert_eq!(json_escape("日本語 café"), "日本語 café");
+    }
+
+    #[test]
+    fn format_message_escapes_fields() {
+        let msg = Message::builder()
+            .message_id("id-1")
+            .body("line1\n\"line2\"")
+            .build();
+        assert_eq!(
+            format_message(&msg),
+            r#"{"messageId":"id-1","body":"line1\n\"line2\"","attributes":{}}"#
+        );
+    }
+
+    #[test]
+    fn parse_backoff_args_rejects_non_finite_and_invalid() {
+        assert!(parse_backoff_args(f64::NAN, 300.0, 2.0).is_none());
+        assert!(parse_backoff_args(1.0, f64::NAN, 2.0).is_none());
+        assert!(parse_backoff_args(1.0, 300.0, f64::NAN).is_none());
+        assert!(parse_backoff_args(f64::INFINITY, 300.0, 2.0).is_none());
+        assert!(parse_backoff_args(1.0, f64::INFINITY, 2.0).is_none());
+        assert!(parse_backoff_args(1.0, 300.0, f64::INFINITY).is_none());
+        assert!(parse_backoff_args(0.0, 300.0, 2.0).is_none());
+        assert!(parse_backoff_args(-1.0, 300.0, 2.0).is_none());
+        assert!(parse_backoff_args(10.0, 5.0, 2.0).is_none());
+        assert!(parse_backoff_args(1.0, 300.0, 0.5).is_none());
+        assert!(parse_backoff_args(1.0, 1e20, 2.0).is_none());
+        assert!(parse_backoff_args(1e-20, 300.0, 2.0).is_none());
+
+        assert_eq!(
+            parse_backoff_args(1.0, 300.0, 1e20),
+            Some((Duration::from_secs(1), Duration::from_secs(300), 1e20))
+        );
+    }
+
+    #[tokio::test]
+    async fn run_command_ignores_unread_stdin() {
+        let msg = Message::builder()
+            .message_id("m-1")
+            .body("x".repeat(1024 * 1024))
+            .build();
+        let res = run_command(&["true".into()], &msg).await;
+        assert!(res.is_ok(), "expected Ok(()), got {res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_command_nonzero_exit_is_error() {
+        let msg = Message::builder().message_id("m-2").body("payload").build();
+        let res = run_command(&["false".into()], &msg).await;
+        assert!(res.is_err(), "expected Err, got {res:?}");
+    }
+
+    #[tokio::test]
+    async fn run_command_passes_body_and_message_id() {
+        let msg = Message::builder()
+            .message_id("m-42")
+            .body("hello body")
+            .build();
+        let res = run_command(
+            &[
+                "sh".into(),
+                "-c".into(),
+                r#"test "$SQS_MESSAGE_ID" = "m-42" && test "$(cat)" = "hello body""#.into(),
+            ],
+            &msg,
+        )
+        .await;
+        assert!(res.is_ok(), "expected Ok(()), got {res:?}");
+    }
 }
