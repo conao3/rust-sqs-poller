@@ -2,7 +2,7 @@
 name = "sqs-poller"
 version = "0.1.1"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.94.1"
 license = "Apache-2.0"
 description = "An SQS poller that backs off exponentially while the queue is empty and resets the moment a message arrives"
 repository = "https://github.com/conao3/rust-sqs-poller"
