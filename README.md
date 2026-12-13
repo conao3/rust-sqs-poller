@@ -8,7 +8,7 @@
   <a href="https://crates.io/crates/sqs-poller"><img src="https://img.shields.io/crates/v/sqs-poller" alt="Latest release on crates.io"></a>
   <a href="https://github.com/conao3/rust-sqs-poller/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-sqs-poller/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/rust-sqs-poller" alt="License: Apache-2.0"></a>
-  <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.82%2B-orange" alt="Rust 1.82+"></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.94.1%2B-orange" alt="Rust 1.94.1+"></a>
   <a href="https://github.com/conao3/rust-sqs-poller/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-sqs-poller?style=flat" alt="GitHub stars"></a>
 </p>
 
