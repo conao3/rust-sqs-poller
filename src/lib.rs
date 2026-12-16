@@ -9,7 +9,6 @@
 //! per `max_interval` (plus the long poll wait itself).
 //!
 //! ```no_run
-//! use std::time::Duration;
 //! use sqs_poller::{run, Config};
 //! use tokio_util::sync::CancellationToken;
 //!
@@ -17,7 +16,7 @@
 //! async fn main() {
 //!     let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
 //!     let client = aws_sdk_sqs::Client::new(&aws);
-//!     let config = Config::new("https://sqs.ap-northeast-1.amazonaws.com/123456789012/jobs");
+//!     let config = Config::new("https://example.invalid/queue");
 //!     let shutdown = CancellationToken::new();
 //!     let stats = run(config, client, |message| async move {
 //!         println!("{}", message.body.as_deref().unwrap_or_default());
@@ -53,8 +52,8 @@ pub type HandlerResult = Result<(), Box<dyn StdError + Send + Sync>>;
 pub enum Error {
     /// A `ReceiveMessage` call failed.
     Receive(Box<dyn StdError + Send + Sync>),
-    /// A `DeleteMessage` call failed. The message stays in the queue and
-    /// will be delivered again.
+    /// A `DeleteMessage` call failed or the message had no receipt handle.
+    /// The message may be delivered again.
     Delete(Box<dyn StdError + Send + Sync>),
     /// The handler returned an error for a message. The message stays in
     /// the queue.
@@ -71,7 +70,88 @@ impl std::fmt::Display for Error {
     }
 }
 
-impl StdError for Error {}
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Receive(error) | Self::Delete(error) | Self::Handler(error) => {
+                Some(error.as_ref())
+            }
+        }
+    }
+}
+
+/// Invalid poller configuration. Returned by [`Config::validate`],
+/// [`RunOptions::validate`], and [`run_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConfigError {
+    /// The queue URL is empty or whitespace.
+    EmptyQueueUrl,
+    /// The minimum interval is zero.
+    ZeroMinInterval,
+    /// The maximum interval is shorter than the minimum.
+    InvalidMaxInterval,
+    /// The multiplier is not finite or is below one.
+    InvalidMultiplier,
+    /// The long polling wait is outside SQS's 0–20 second range.
+    InvalidWaitTime,
+    /// The receive batch size is outside SQS's 1–10 message range.
+    InvalidMaxMessages,
+    /// The visibility timeout is outside SQS's 0–43,200 second range.
+    InvalidVisibilityTimeout,
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EmptyQueueUrl => "queue URL must not be empty",
+            Self::ZeroMinInterval => "min interval must be positive",
+            Self::InvalidMaxInterval => "max interval must be at least min",
+            Self::InvalidMultiplier => "multiplier must be finite and at least 1.0",
+            Self::InvalidWaitTime => "wait-time-seconds must be between 0 and 20",
+            Self::InvalidMaxMessages => "max-messages must be between 1 and 10",
+            Self::InvalidVisibilityTimeout => {
+                "visibility-timeout-seconds must be between 0 and 43200"
+            }
+        })
+    }
+}
+
+impl StdError for ConfigError {}
+
+/// Optional receive settings for [`run_with_options`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RunOptions {
+    visibility_timeout_seconds: Option<i32>,
+}
+
+impl RunOptions {
+    /// Uses the queue's visibility timeout, without overriding it.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets a per-receive visibility timeout in seconds (0 through 43,200).
+    ///
+    /// It starts when the messages are received, not when each handler
+    /// starts. Allow enough time for the whole batch and delete requests.
+    /// Zero makes messages immediately visible again.
+    pub fn with_visibility_timeout_seconds(mut self, seconds: i32) -> Self {
+        self.visibility_timeout_seconds = Some(seconds);
+        self
+    }
+
+    /// Validates the receive options without making an AWS request.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .visibility_timeout_seconds
+            .is_some_and(|seconds| !(0..=43_200).contains(&seconds))
+        {
+            return Err(ConfigError::InvalidVisibilityTimeout);
+        }
+        Ok(())
+    }
+}
 
 /// Poller configuration.
 #[derive(Clone)]
@@ -99,6 +179,7 @@ pub struct Config {
 }
 
 impl Config {
+    /// Creates a configuration with the documented defaults.
     pub fn new(queue_url: impl Into<String>) -> Self {
         Self {
             queue_url: queue_url.into(),
@@ -110,6 +191,24 @@ impl Config {
             jitter: true,
             on_error: None,
         }
+    }
+
+    /// Validates the backoff and SQS request bounds without contacting AWS.
+    ///
+    /// This checks that a queue URL was supplied, not whether it exists or
+    /// is permitted by AWS.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.queue_url.trim().is_empty() {
+            return Err(ConfigError::EmptyQueueUrl);
+        }
+        Backoff::validate(self.min_interval, self.max_interval, self.multiplier)?;
+        if !(0..=20).contains(&self.wait_time_seconds) {
+            return Err(ConfigError::InvalidWaitTime);
+        }
+        if !(1..=10).contains(&self.max_messages) {
+            return Err(ConfigError::InvalidMaxMessages);
+        }
+        Ok(())
     }
 
     fn report(&self, error: Error) {
@@ -126,8 +225,8 @@ pub struct Stats {
     pub received: u64,
     /// Messages deleted after the handler returned `Ok`.
     pub deleted: u64,
-    /// Messages the handler rejected, plus messages whose delete call
-    /// failed. Both stay in the queue for redelivery.
+    /// Messages the handler rejected, plus messages that could not be
+    /// deleted. They may be delivered again.
     pub failed: u64,
     /// Receives that returned no message.
     pub empty_polls: u64,
@@ -139,8 +238,13 @@ fn jittered(delay: Duration, jitter: bool) -> Duration {
     if !jitter {
         return delay;
     }
-    let half = delay / 2;
-    half + half.mul_f64(fastrand::f64())
+    let nanos = delay.as_nanos();
+    let jittered_nanos = fastrand::u128(nanos.div_ceil(2)..=nanos);
+    // The sampled value is at most delay, so the components fit Duration.
+    Duration::new(
+        (jittered_nanos / 1_000_000_000) as u64,
+        (jittered_nanos % 1_000_000_000) as u32,
+    )
 }
 
 /// Sleeps for `delay`, returning `false` if shutdown fired first.
@@ -158,7 +262,16 @@ async fn sleep_or_shutdown(delay: Duration, shutdown: &CancellationToken) -> boo
 /// The first poll runs immediately. While receives come back empty, the
 /// sleep between polls grows exponentially (see [`Backoff`]); a receive
 /// with at least one message resets it. Messages are processed one at a
-/// time, in receive order.
+/// time, in receive order. Consecutive receive errors have an independent
+/// backoff with the same settings, reset by any successful receive.
+///
+/// Cancellation interrupts in-flight receives and sleeps. An active handler
+/// and its delete, if accepted, finish before returning. Other messages from
+/// that batch are not started or deleted and become visible according to SQS
+/// visibility rules.
+///
+/// For checked configuration and optional receive settings, use
+/// [`run_with_options`].
 ///
 /// # Panics
 ///
@@ -174,7 +287,42 @@ where
     F: Fn(Message) -> Fut + Send + Sync,
     Fut: Future<Output = HandlerResult> + Send,
 {
-    let mut backoff = Backoff::new(config.min_interval, config.max_interval, config.multiplier);
+    poll(config, RunOptions::default(), client, handler, shutdown).await
+}
+
+/// Validates the configuration and receive options, then polls as in [`run`].
+///
+/// Returns invalid settings before sending any requests or invoking the handler.
+pub async fn run_with_options<F, Fut>(
+    config: Config,
+    options: RunOptions,
+    client: Client,
+    handler: F,
+    shutdown: CancellationToken,
+) -> Result<Stats, ConfigError>
+where
+    F: Fn(Message) -> Fut + Send + Sync,
+    Fut: Future<Output = HandlerResult> + Send,
+{
+    config.validate()?;
+    options.validate()?;
+    Ok(poll(config, options, client, handler, shutdown).await)
+}
+
+async fn poll<F, Fut>(
+    config: Config,
+    options: RunOptions,
+    client: Client,
+    handler: F,
+    shutdown: CancellationToken,
+) -> Stats
+where
+    F: Fn(Message) -> Fut + Send + Sync,
+    Fut: Future<Output = HandlerResult> + Send,
+{
+    let mut idle_backoff =
+        Backoff::new(config.min_interval, config.max_interval, config.multiplier);
+    let mut error_backoff = idle_backoff;
     let mut stats = Stats::default();
     loop {
         let output = tokio::select! {
@@ -185,22 +333,28 @@ where
                 .queue_url(&config.queue_url)
                 .wait_time_seconds(config.wait_time_seconds)
                 .max_number_of_messages(config.max_messages)
+                .set_visibility_timeout(options.visibility_timeout_seconds)
                 .send() => out,
         };
         match output {
             Ok(out) => {
+                error_backoff.reset();
                 let messages = out.messages.unwrap_or_default();
                 if messages.is_empty() {
                     stats.empty_polls += 1;
-                    let delay = jittered(backoff.on_empty(), config.jitter);
+                    let delay = jittered(idle_backoff.on_empty(), config.jitter);
                     if !sleep_or_shutdown(delay, &shutdown).await {
                         break;
                     }
                 } else {
-                    backoff.on_message();
+                    idle_backoff.on_message();
                     for message in messages {
+                        if shutdown.is_cancelled() {
+                            break;
+                        }
                         stats.received += 1;
-                        let receipt_handle = message.receipt_handle.clone();
+                        let receipt_handle =
+                            message.receipt_handle.clone().filter(|h| !h.is_empty());
                         match handler(message).await {
                             Ok(()) => match receipt_handle {
                                 Some(handle) => {
@@ -237,7 +391,7 @@ where
             Err(e) => {
                 stats.receive_errors += 1;
                 config.report(Error::Receive(Box::new(e)));
-                let delay = jittered(backoff.on_empty(), config.jitter);
+                let delay = jittered(error_backoff.on_empty(), config.jitter);
                 if !sleep_or_shutdown(delay, &shutdown).await {
                     break;
                 }
@@ -264,12 +418,19 @@ mod tests {
 
     #[test]
     fn jitter_stays_within_half_to_full() {
-        let delay = Duration::from_secs(100);
-        for _ in 0..100 {
-            let got = jittered(delay, true);
-            assert!(got >= Duration::from_secs(50) && got <= delay, "{got:?}");
+        for delay in [
+            Duration::from_nanos(1),
+            Duration::from_nanos(3),
+            Duration::from_secs(100),
+            Duration::MAX,
+        ] {
+            for _ in 0..100 {
+                let got = jittered(delay, true);
+                assert!(got.as_nanos() >= delay.as_nanos().div_ceil(2));
+                assert!(got <= delay);
+            }
+            assert_eq!(jittered(delay, false), delay);
         }
-        assert_eq!(jittered(delay, false), delay);
     }
 
     #[tokio::test]

@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use crate::ConfigError;
+
 /// Exponential backoff for the sleep between polls.
 ///
 /// The delay starts at `min`. Every empty poll grows it by `multiplier`,
@@ -23,18 +25,32 @@ impl Backoff {
     /// Panics if `min` is zero, if `max < min`, or if `multiplier` is not
     /// finite or is less than `1.0`.
     pub fn new(min: Duration, max: Duration, multiplier: f64) -> Self {
-        assert!(!min.is_zero(), "min interval must be positive");
-        assert!(max >= min, "max interval must be at least min");
-        assert!(
-            multiplier.is_finite() && multiplier >= 1.0,
-            "multiplier must be finite and at least 1.0"
-        );
+        if let Err(error) = Self::validate(min, max, multiplier) {
+            panic!("{error}");
+        }
         Self {
             min,
             max,
             multiplier,
             current: min,
         }
+    }
+
+    pub(crate) fn validate(
+        min: Duration,
+        max: Duration,
+        multiplier: f64,
+    ) -> Result<(), ConfigError> {
+        if min.is_zero() {
+            return Err(ConfigError::ZeroMinInterval);
+        }
+        if max < min {
+            return Err(ConfigError::InvalidMaxInterval);
+        }
+        if !multiplier.is_finite() || multiplier < 1.0 {
+            return Err(ConfigError::InvalidMultiplier);
+        }
+        Ok(())
     }
 
     /// The delay to sleep now, before the next poll.
@@ -46,8 +62,15 @@ impl Backoff {
     /// delay for the next empty poll.
     pub fn on_empty(&mut self) -> Duration {
         let delay = self.current;
-        self.current = Duration::try_from_secs_f64(self.current.as_secs_f64() * self.multiplier)
-            .map_or(self.max, |d| d.min(self.max));
+        if self.multiplier > 1.0 && delay < self.max {
+            // Float conversion can round down or fail to advance at nanosecond
+            // resolution. Preserve monotonic growth and exact bounds.
+            let next = Duration::try_from_secs_f64(delay.as_secs_f64() * self.multiplier)
+                .unwrap_or(self.max);
+            self.current = next
+                .max(delay.saturating_add(Duration::from_nanos(1)))
+                .min(self.max);
+        }
         delay
     }
 
@@ -129,6 +152,30 @@ mod tests {
         let mut b = Backoff::new(start, max, 2.0);
         assert_eq!(b.on_empty(), start);
         assert_eq!(b.on_empty(), max);
+    }
+
+    #[test]
+    fn multiplier_of_one_preserves_exact_delay() {
+        let start = Duration::new(1 << 54, 123);
+        let mut b = Backoff::new(start, Duration::MAX, 1.0);
+        for _ in 0..4 {
+            assert_eq!(b.on_empty(), start);
+        }
+    }
+
+    #[test]
+    fn subnanosecond_growth_makes_progress_without_overshooting() {
+        let mut b = Backoff::new(Duration::from_nanos(1), Duration::from_nanos(3), 1.01);
+        let delays: Vec<_> = (0..4).map(|_| b.on_empty().as_nanos()).collect();
+        assert_eq!(delays, [1, 2, 3, 3]);
+    }
+
+    #[test]
+    fn exact_large_cap_is_sticky() {
+        let cap = Duration::new(1 << 54, 123);
+        let mut b = Backoff::new(cap, cap, 1.000_000_000_000_000_2);
+        assert_eq!(b.on_empty(), cap);
+        assert_eq!(b.current(), cap);
     }
 
     #[test]

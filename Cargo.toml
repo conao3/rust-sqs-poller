@@ -21,12 +21,13 @@ aws-sdk-sqs = { version = "1", default-features = false, features = ["default-ht
 clap = { version = "4", features = ["derive", "env"] }
 fastrand = "2"
 reqwest = { version = "0.13", features = ["rustls"], default-features = false, optional = true }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = "0.7"
 
 [dev-dependencies]
 aws-sdk-sqs = { version = "1", default-features = false, features = ["test-util"] }
 aws-smithy-mocks = "0.3"
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 lto = true

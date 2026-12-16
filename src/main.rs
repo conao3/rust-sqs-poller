@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use sqs_poller::{run, Config, HandlerResult, Message};
+use sqs_poller::{run_with_options, Config, HandlerResult, Message, RunOptions};
 use tokio_util::sync::CancellationToken;
 
 /// Polls an SQS queue with an exponential backoff while the queue is
@@ -50,6 +50,10 @@ struct Args {
     /// MaxNumberOfMessages of each receive.
     #[arg(long, default_value_t = 10)]
     max_messages: i32,
+
+    /// Override the queue's visibility timeout for each batch (0–43200 seconds).
+    #[arg(long)]
+    visibility_timeout_seconds: Option<i32>,
 
     /// Disable jitter on the backoff sleeps.
     #[arg(long)]
@@ -127,6 +131,7 @@ async fn run_command(command: &[String], message: &Message) -> HandlerResult {
             message.message_id.as_deref().unwrap_or_default(),
         )
         .stdin(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(err) = stdin
@@ -134,7 +139,6 @@ async fn run_command(command: &[String], message: &Message) -> HandlerResult {
             .await
         {
             if err.kind() != std::io::ErrorKind::BrokenPipe {
-                let _ = child.wait().await;
                 return Err(err.into());
             }
         }
@@ -148,9 +152,13 @@ async fn run_command(command: &[String], message: &Message) -> HandlerResult {
 }
 
 #[cfg(feature = "http")]
-async fn post_message(http: &reqwest::Client, endpoint: &str, message: &Message) -> HandlerResult {
+async fn post_message(
+    http: &reqwest::Client,
+    endpoint: &reqwest::Url,
+    message: &Message,
+) -> HandlerResult {
     let response = http
-        .post(endpoint)
+        .post(endpoint.clone())
         .header(
             "x-sqs-message-id",
             message.message_id.as_deref().unwrap_or_default(),
@@ -187,6 +195,73 @@ fn parse_backoff_args(
     Some((min_interval, max_interval, multiplier))
 }
 
+enum Sink {
+    Stdout,
+    Command(Vec<String>),
+    #[cfg(feature = "http")]
+    Http(reqwest::Client, reqwest::Url),
+}
+
+impl Sink {
+    fn from_args(args: &Args) -> Result<Self, String> {
+        if let Some(endpoint) = &args.endpoint {
+            #[cfg(feature = "http")]
+            {
+                let url = reqwest::Url::parse(endpoint)
+                    .ok()
+                    .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                    .ok_or("endpoint must be an absolute HTTP or HTTPS URL")?;
+                let http = reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|error| format!("could not initialize HTTP sink: {error}"))?;
+                return Ok(Self::Http(http, url));
+            }
+            #[cfg(not(feature = "http"))]
+            {
+                let _ = endpoint;
+                return Err("--endpoint needs the http feature, which this build lacks".into());
+            }
+        }
+        Ok(match &args.command {
+            Some(command) => Self::Command(command.clone()),
+            None => Self::Stdout,
+        })
+    }
+
+    async fn deliver(&self, message: &Message) -> HandlerResult {
+        match self {
+            Self::Stdout => print_message(message),
+            Self::Command(command) => run_command(command, message).await,
+            #[cfg(feature = "http")]
+            Self::Http(http, endpoint) => post_message(http, endpoint, message).await,
+        }
+    }
+}
+
+fn install_shutdown_signal(shutdown: CancellationToken) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+            }
+            shutdown.cancel();
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            shutdown.cancel();
+        }
+    });
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
@@ -199,17 +274,7 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     };
 
-    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
-    if let Some(region) = &args.region {
-        loader = loader.region(aws_sdk_sqs::config::Region::new(region.clone()));
-    }
-    if let Some(profile) = &args.profile {
-        loader = loader.profile_name(profile);
-    }
-    let aws = loader.load().await;
-    let client = aws_sdk_sqs::Client::new(&aws);
-
-    let mut config = Config::new(args.queue_url.clone());
+    let mut config = Config::new(&args.queue_url);
     config.min_interval = min_interval;
     config.max_interval = max_interval;
     config.multiplier = multiplier;
@@ -218,68 +283,58 @@ async fn main() -> ExitCode {
     config.jitter = !args.no_jitter;
     config.on_error = Some(Arc::new(|error| eprintln!("sqs-poller: {error}")));
 
-    let shutdown = CancellationToken::new();
-    let trigger = shutdown.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        trigger.cancel();
-    });
-    #[cfg(unix)]
-    {
-        let trigger = shutdown.clone();
-        tokio::spawn(async move {
-            if let Ok(mut term) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                term.recv().await;
-                trigger.cancel();
-            }
-        });
+    let options = match args.visibility_timeout_seconds {
+        Some(seconds) => RunOptions::new().with_visibility_timeout_seconds(seconds),
+        None => RunOptions::new(),
+    };
+    if let Err(error) = config.validate().and_then(|()| options.validate()) {
+        eprintln!("error: {error}");
+        return ExitCode::from(2);
     }
-
-    let stats = if let Some(endpoint) = &args.endpoint {
-        #[cfg(feature = "http")]
-        {
-            let http = reqwest::Client::new();
-            let endpoint = endpoint.clone();
-            run(
-                config,
-                client,
-                move |message| {
-                    let http = http.clone();
-                    let endpoint = endpoint.clone();
-                    async move { post_message(&http, &endpoint, &message).await }
-                },
-                shutdown,
-            )
-            .await
-        }
-        #[cfg(not(feature = "http"))]
-        {
-            let _ = endpoint;
-            eprintln!("error: --endpoint needs the http feature, which this build lacks");
+    let sink = match Sink::from_args(&args) {
+        Ok(sink) => Arc::new(sink),
+        Err(error) => {
+            eprintln!("error: {error}");
             return ExitCode::from(2);
         }
-    } else if let Some(command) = &args.command {
-        let command = command.clone();
-        run(
-            config,
-            client,
-            move |message| {
-                let command = command.clone();
-                async move { run_command(&command, &message).await }
-            },
-            shutdown,
-        )
-        .await
-    } else {
-        run(
-            config,
-            client,
-            |message| async move { print_message(&message) },
-            shutdown,
-        )
-        .await
+    };
+
+    let shutdown = CancellationToken::new();
+    if let Err(error) = install_shutdown_signal(shutdown.clone()) {
+        eprintln!("error: could not listen for shutdown signals: {error}");
+        return ExitCode::FAILURE;
+    }
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if let Some(region) = &args.region {
+        loader = loader.region(aws_sdk_sqs::config::Region::new(region.clone()));
+    }
+    if let Some(profile) = &args.profile {
+        loader = loader.profile_name(profile);
+    }
+    let aws = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return ExitCode::SUCCESS,
+        aws = loader.load() => aws,
+    };
+    let client = aws_sdk_sqs::Client::new(&aws);
+
+    let stats = match run_with_options(
+        config,
+        options,
+        client,
+        move |message| {
+            let sink = Arc::clone(&sink);
+            async move { sink.deliver(&message).await }
+        },
+        shutdown,
+    )
+    .await
+    {
+        Ok(stats) => stats,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
     };
 
     eprintln!(

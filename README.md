@@ -43,18 +43,18 @@ An idle queue costs about 350 receives a day at the defaults instead of 4,320: e
 
 ```console
 $ cargo install sqs-poller
-$ sqs-poller --queue-url https://sqs.ap-northeast-1.amazonaws.com/123456789012/jobs
+$ sqs-poller --queue-url "$SQS_QUEUE_URL"
 ```
 
 Each message goes to one sink. A message is deleted only when its sink accepts it:
 
 - **Standard output (default).** Prints one JSON line per message with `messageId`, `body`, and `attributes`. The poller does not request message attributes, so `attributes` is an empty object. Handy for pipes and for draining a queue into a file.
-- **HTTP endpoint.** `sqs-poller --queue-url <url> --endpoint http://127.0.0.1:8080/work` POSTs each message body, with an `x-sqs-message-id` header. A 2xx answer deletes the message, anything else leaves it for redelivery. This is the sqsd shape, without the daemon having to run on Elastic Beanstalk.
+- **HTTP endpoint.** `sqs-poller --queue-url <url> --endpoint http://127.0.0.1:8080/work` POSTs each message body, with an `x-sqs-message-id` header. A 2xx answer deletes the message; redirects and other responses leave it for redelivery. This is the sqsd shape, without the daemon having to run on Elastic Beanstalk.
 - **Command.** `sqs-poller --queue-url <url> --command ./handle.sh` runs the command once per message, with the body on stdin and the message ID in `$SQS_MESSAGE_ID`. Exit status 0 deletes the message.
 
-A message a sink rejects stays in the queue. The visibility timeout makes it available again, and the queue's redrive policy sends it to the dead-letter queue after the configured number of attempts. Nothing about that is specific to this tool, so your existing DLQ setup keeps working.
+A message a sink rejects is not deleted. It becomes eligible for redelivery when its visibility timeout expires, subject to the queue's redrive policy. SQS can deliver duplicates, including when the outcome of a delete request is unknown; make handlers safe to run more than once.
 
-AWS credentials and region come from the standard SDK chain (environment, shared config, IAM role, and so on). `--region` and `--profile` override them. Ctrl-C and SIGTERM trigger a graceful shutdown, and the poller prints the run's counters to stderr.
+AWS credentials and region come from the standard SDK chain (environment, shared config, IAM role, and so on). `--region` and `--profile` override them. Ctrl-C and, on Unix, SIGTERM interrupt any receive or sleep in progress. If a sink is already handling a message, the poller lets it finish and deletes the message if accepted. It does not start other messages from the batch; they become visible again according to the queue's visibility rules. The poller prints its counters to stderr when the run stops. Shutdown waits for an active sink to return.
 
 ### Tuning
 
@@ -63,28 +63,32 @@ AWS credentials and region come from the standard SDK chain (environment, shared
 | `--min-interval-secs` | 1 | Sleep after the first empty poll, and the reset value |
 | `--max-interval-secs` | 300 | Longest sleep between polls |
 | `--multiplier` | 2.0 | Growth factor per empty poll |
-| `--wait-time-seconds` | 20 | `WaitTimeSeconds` of each receive |
-| `--max-messages` | 10 | `MaxNumberOfMessages` of each receive |
+| `--wait-time-seconds` | 20 | `WaitTimeSeconds` of each receive (0–20 seconds) |
+| `--max-messages` | 10 | `MaxNumberOfMessages` of each receive (1–10) |
+| `--visibility-timeout-seconds` | queue default | Visibility timeout for each receive (0–43,200 seconds) |
 | `--no-jitter` | off | Sleeps are jittered by default (equal jitter), so pollers sharing a queue do not wake up in lockstep |
 
-The queue URL can also come from the `SQS_POLLER_QUEUE_URL` environment variable.
+The queue URL can also come from the `SQS_POLLER_QUEUE_URL` environment variable. The visibility countdown starts for the whole batch at receive time, not separately for each message. For slow handlers, allow time for all sequential handlers and deletes, or use `--max-messages 1`. A visibility timeout of zero allows immediate redelivery. The poller does not extend visibility automatically.
 
 ## Library
 
 ```rust
-use sqs_poller::{run, Config};
+use sqs_poller::{run_with_options, Config, RunOptions};
 use tokio_util::sync::CancellationToken;
 
 let aws = aws_config::load_defaults(aws_config::BehaviorVersion::latest()).await;
 let client = aws_sdk_sqs::Client::new(&aws);
 let config = Config::new(queue_url);
-let stats = run(config, client, |message| async move {
+let options = RunOptions::new().with_visibility_timeout_seconds(120);
+let stats = run_with_options(config, options, client, |message| async move {
     // Return Ok(()) to delete the message, Err to leave it for redelivery.
     process(message.body.as_deref().unwrap_or_default()).await
-}, CancellationToken::new()).await;
+}, CancellationToken::new()).await?;
 ```
 
-The handler runs one message at a time, in receive order. `run` returns the counters (`received`, `deleted`, `failed`, `empty_polls`, `receive_errors`) once the cancellation token fires. Receive, delete, and handler errors go to the optional `Config::on_error` callback. After a receive error, `run` grows the sleep as it does after an empty poll and polls again. A message whose delete fails stays in the queue and comes back after its visibility timeout.
+The handler runs one message at a time, in receive order. Wire the cancellation token to your application's shutdown signal. `run_with_options` validates settings before polling and returns a typed `ConfigError` on invalid bounds; you can also call `Config::validate` without an AWS client. The existing `run` function uses the queue's visibility timeout and returns `Stats` directly.
+
+When the run stops, the counters report messages handed to the handler, deletes, failed messages, empty polls and receive errors. Receive, delete and handler errors go to the optional `Config::on_error` callback. Consecutive receive errors back off using their own sequence with the same settings. Any successful receive resets the error sequence, while only a non-empty receive resets the idle sequence. An error after a long idle period therefore starts with the initial delay rather than the idle cap.
 
 The backoff itself is a small pure type, [`Backoff`](https://docs.rs/sqs-poller/latest/sqs_poller/struct.Backoff.html), if you want the sleep math inside your own receive loop.
 
