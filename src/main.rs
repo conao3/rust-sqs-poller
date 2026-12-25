@@ -27,7 +27,8 @@ struct Args {
 
     /// Run this command once per message, with the message body on
     /// standard input and its ID in $SQS_MESSAGE_ID. The message is
-    /// deleted when the command exits with status 0.
+    /// deleted when the command exits with status 0. Every argument after
+    /// this flag belongs to the command, so put it last.
     #[arg(long, num_args = 1.., allow_hyphen_values = true)]
     command: Option<Vec<String>>,
 
@@ -122,9 +123,38 @@ fn print_message(message: &Message) -> HandlerResult {
     Ok(())
 }
 
+fn is_broken_pipe(result: &HandlerResult) -> bool {
+    result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<std::io::Error>())
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+}
+
+/// Joins an error with its causes. SDK and HTTP client errors name only the
+/// failing stage and keep the reason in their sources.
+fn describe_error(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let detail = cause.to_string();
+        if !text.contains(&detail) {
+            text.push_str(": ");
+            text.push_str(&detail);
+        }
+        source = cause.source();
+    }
+    text
+}
+
 async fn run_command(command: &[String], message: &Message) -> HandlerResult {
     use tokio::io::AsyncWriteExt as _;
-    let mut child = tokio::process::Command::new(&command[0])
+    let mut process = tokio::process::Command::new(&command[0]);
+    // A terminal sends Ctrl-C to its whole foreground process group. A
+    // separate group lets the active command finish its message.
+    #[cfg(unix)]
+    process.process_group(0);
+    let mut child = process
         .args(&command[1..])
         .env(
             "SQS_MESSAGE_ID",
@@ -281,7 +311,9 @@ async fn main() -> ExitCode {
     config.wait_time_seconds = args.wait_time_seconds;
     config.max_messages = args.max_messages;
     config.jitter = !args.no_jitter;
-    config.on_error = Some(Arc::new(|error| eprintln!("sqs-poller: {error}")));
+    config.on_error = Some(Arc::new(|error| {
+        eprintln!("sqs-poller: {}", describe_error(&error))
+    }));
 
     let options = match args.visibility_timeout_seconds {
         Some(seconds) => RunOptions::new().with_visibility_timeout_seconds(seconds),
@@ -317,6 +349,8 @@ async fn main() -> ExitCode {
         aws = loader.load() => aws,
     };
     let client = aws_sdk_sqs::Client::new(&aws);
+    let output_closed = CancellationToken::new();
+    let on_output_closed = (output_closed.clone(), shutdown.clone());
 
     let stats = match run_with_options(
         config,
@@ -324,7 +358,17 @@ async fn main() -> ExitCode {
         client,
         move |message| {
             let sink = Arc::clone(&sink);
-            async move { sink.deliver(&message).await }
+            let (output_closed, shutdown) = on_output_closed.clone();
+            async move {
+                let result = sink.deliver(&message).await;
+                // No later message can be printed either. Stop instead of
+                // spending the receive count of everything in the queue.
+                if matches!(*sink, Sink::Stdout) && is_broken_pipe(&result) {
+                    output_closed.cancel();
+                    shutdown.cancel();
+                }
+                result
+            }
         },
         shutdown,
     )
@@ -341,6 +385,10 @@ async fn main() -> ExitCode {
         "sqs-poller: stopped. received {}, deleted {}, failed {}, empty polls {}, receive errors {}",
         stats.received, stats.deleted, stats.failed, stats.empty_polls, stats.receive_errors
     );
+    if output_closed.is_cancelled() {
+        eprintln!("error: standard output is closed");
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }
 

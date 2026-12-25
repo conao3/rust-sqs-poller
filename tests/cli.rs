@@ -100,13 +100,14 @@ fn cli_rejects_an_unusable_http_sink_at_startup() {
 }
 
 #[cfg(unix)]
-#[test]
-fn cli_receives_deletes_and_exits_while_a_receive_is_in_flight() {
+mod queue {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
-    use std::process::Child;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
 
-    struct Running(Child);
+    pub struct Running(pub Child);
     impl Drop for Running {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -114,7 +115,7 @@ fn cli_receives_deletes_and_exits_while_a_receive_is_in_flight() {
         }
     }
 
-    fn request(listener: &TcpListener) -> (TcpStream, String, String) {
+    pub fn request(listener: &TcpListener) -> (TcpStream, String, String) {
         let deadline = Instant::now() + Duration::from_secs(10);
         let (mut stream, _) = loop {
             match listener.accept() {
@@ -159,18 +160,76 @@ fn cli_receives_deletes_and_exits_while_a_receive_is_in_flight() {
         (stream, headers, String::from_utf8(body).unwrap())
     }
 
-    fn respond(mut stream: TcpStream, body: &str) {
+    pub fn respond(stream: TcpStream, body: &str) {
+        respond_with(stream, "200 OK", body);
+    }
+
+    pub fn respond_with(mut stream: TcpStream, status: &str, body: &str) {
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/x-amz-json-1.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
         )
         .unwrap();
     }
 
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    pub fn mock_queue() -> (TcpListener, String) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        (listener, endpoint)
+    }
+
+    pub fn wait_for_exit(child: &mut Running) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "CLI failed to exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn spawn(endpoint: &str, args: &[&str]) -> Running {
+        Running(
+            super::cli()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("AWS_ENDPOINT_URL", endpoint)
+                .env("AWS_ENDPOINT_URL_SQS", endpoint)
+                .args(["--queue-url", &format!("{endpoint}/queue")])
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    pub fn signal(signal: &str, target: &str) {
+        assert!(std::process::Command::new("kill")
+            .args([signal, "--", target])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    pub fn stderr(child: &mut Running) -> String {
+        let mut text = String::new();
+        let mut pipe = child.0.stderr.take().unwrap();
+        pipe.read_to_string(&mut text).unwrap();
+        text
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_receives_deletes_and_exits_while_a_receive_is_in_flight() {
+    use queue::{mock_queue, request, respond, wait_for_exit, Running};
+    use std::io::Read;
+
+    let (listener, endpoint) = mock_queue();
     let queue_url = format!("{endpoint}/queue");
     let mut child = Running(
         cli()
@@ -219,18 +278,7 @@ fn cli_receives_deletes_and_exits_while_a_receive_is_in_flight() {
         .status()
         .unwrap()
         .success());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(status.success(), "{status}");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "CLI failed to exit after SIGTERM"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(wait_for_exit(&mut child).success());
     let mut stdout = String::new();
     child
         .0
@@ -253,6 +301,105 @@ fn cli_receives_deletes_and_exits_while_a_receive_is_in_flight() {
         .unwrap();
     assert!(
         stderr.contains("received 1, deleted 1, failed 0, empty polls 0, receive errors 0"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_reports_the_service_error_code_and_message() {
+    use queue::{mock_queue, request, respond_with, signal, spawn, stderr, wait_for_exit};
+
+    for (status, kind, message) in [
+        ("403 Forbidden", "AccessDeniedException", "not authorized"),
+        ("400 Bad Request", "QueueDoesNotExist", "no such queue"),
+    ] {
+        let (listener, endpoint) = mock_queue();
+        let mut child = spawn(
+            &endpoint,
+            &["--min-interval-secs", "0.01", "--max-interval-secs", "0.01"],
+        );
+        let (receive, _, _) = request(&listener);
+        respond_with(
+            receive,
+            status,
+            &format!(r#"{{"__type":"com.amazonaws.sqs#{kind}","message":"{message}"}}"#),
+        );
+        let (_pending, _, _) = request(&listener);
+        signal("-TERM", &child.0.id().to_string());
+        assert!(wait_for_exit(&mut child).success());
+        let stderr = stderr(&mut child);
+        assert!(
+            stderr.contains("receive failed: service error: "),
+            "{stderr}"
+        );
+        assert!(stderr.contains(kind), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        assert_eq!(stderr.matches("service error").count(), 1, "{stderr}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_stops_when_standard_output_is_closed() {
+    use queue::{mock_queue, request, respond, spawn, stderr, wait_for_exit};
+
+    let (listener, endpoint) = mock_queue();
+    let mut child = spawn(&endpoint, &[]);
+    let (receive, _, _) = request(&listener);
+    drop(child.0.stdout.take());
+    respond(
+        receive,
+        r#"{"Messages":[{"MessageId":"a","ReceiptHandle":"a","Body":"a"},{"MessageId":"b","ReceiptHandle":"b","Body":"b"}]}"#,
+    );
+    assert_eq!(wait_for_exit(&mut child).code(), Some(1));
+    let stderr = stderr(&mut child);
+    assert!(stderr.contains("standard output is closed"), "{stderr}");
+    assert!(
+        stderr.contains("received 1, deleted 0, failed 1"),
+        "{stderr}"
+    );
+    assert!(listener.accept().is_err(), "a request followed the failure");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_lets_the_active_command_finish_after_a_terminal_interrupt() {
+    use queue::{mock_queue, request, respond, signal, spawn, stderr, wait_for_exit};
+    use std::io::{BufRead, BufReader};
+
+    let (listener, endpoint) = mock_queue();
+    let mut child = spawn(
+        &endpoint,
+        &[
+            "--command",
+            "sh",
+            "-c",
+            "echo started; sleep 1; echo finished",
+        ],
+    );
+    let (receive, _, _) = request(&listener);
+    respond(
+        receive,
+        r#"{"Messages":[{"MessageId":"a","ReceiptHandle":"a","Body":"a"}]}"#,
+    );
+    let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "started");
+    // A terminal delivers Ctrl-C to the whole foreground process group.
+    signal("-INT", &format!("-{}", child.0.id()));
+    assert_eq!(
+        lines.next().map(Result::unwrap).as_deref(),
+        Some("finished")
+    );
+    let (delete, headers, _) = request(&listener);
+    assert!(headers
+        .to_ascii_lowercase()
+        .contains("x-amz-target: amazonsqs.deletemessage"));
+    respond(delete, "{}");
+    assert!(wait_for_exit(&mut child).success());
+    let stderr = stderr(&mut child);
+    assert!(
+        stderr.contains("received 1, deleted 1, failed 0"),
         "{stderr}"
     );
 }

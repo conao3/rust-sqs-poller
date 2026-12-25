@@ -48,13 +48,13 @@ $ sqs-poller --queue-url "$SQS_QUEUE_URL"
 
 Each message goes to one sink. A message is deleted only when its sink accepts it:
 
-- **Standard output (default).** Prints one JSON line per message with `messageId`, `body`, and `attributes`. The poller does not request message attributes, so `attributes` is an empty object. Handy for pipes and for draining a queue into a file.
+- **Standard output (default).** Prints one JSON line per message with `messageId`, `body`, and `attributes`. The poller does not request message attributes, so `attributes` is an empty object. Handy for pipes and for draining a queue into a file. If the reading end of the pipe is closed, the poller stops at the next message with exit status 1, and that message stays in the queue.
 - **HTTP endpoint.** `sqs-poller --queue-url <url> --endpoint http://127.0.0.1:8080/work` POSTs each message body, with an `x-sqs-message-id` header. A 2xx answer deletes the message; redirects and other responses leave it for redelivery. This is the sqsd shape, without the daemon having to run on Elastic Beanstalk.
-- **Command.** `sqs-poller --queue-url <url> --command ./handle.sh` runs the command once per message, with the body on stdin and the message ID in `$SQS_MESSAGE_ID`. Exit status 0 deletes the message.
+- **Command.** `sqs-poller --queue-url <url> --command ./handle.sh` runs the command once per message, with the body on stdin and the message ID in `$SQS_MESSAGE_ID`. Exit status 0 deletes the message. Every argument after `--command` belongs to the command, so put the poller flags before it. On Unix the command runs in its own process group, so Ctrl-C in a terminal stops the poller without interrupting the command.
 
 A message a sink rejects is not deleted. It becomes eligible for redelivery when its visibility timeout expires, subject to the queue's redrive policy. SQS can deliver duplicates, including when the outcome of a delete request is unknown; make handlers safe to run more than once.
 
-AWS credentials and region come from the standard SDK chain (environment, shared config, IAM role, and so on). `--region` and `--profile` override them. Ctrl-C and, on Unix, SIGTERM interrupt any receive or sleep in progress. If a sink is already handling a message, the poller lets it finish and deletes the message if accepted. It does not start other messages from the batch; they become visible again according to the queue's visibility rules. The poller prints its counters to stderr when the run stops. Shutdown waits for an active sink to return.
+AWS credentials and region come from the standard SDK chain (environment, shared config, IAM role, and so on). `--region` and `--profile` override them. Ctrl-C and, on Unix, SIGTERM interrupt any receive or sleep in progress. If a sink is already handling a message, the poller lets it finish and deletes the message if accepted. It does not start other messages from the batch; they become visible again according to the queue's visibility rules. Errors go to stderr with their causes, such as the AWS error code. The poller prints its counters to stderr when the run stops. Shutdown waits for an active sink to return.
 
 ### Tuning
 
