@@ -99,6 +99,13 @@ fn cli_rejects_an_unusable_http_sink_at_startup() {
     assert!(String::from_utf8_lossy(&output.stderr).contains(error));
 }
 
+#[test]
+fn cli_rejects_an_empty_command_at_startup() {
+    let output = startup(&["--queue-url", "https://example.invalid/q", "--command", ""]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("error: command must not be empty"));
+}
+
 #[cfg(unix)]
 mod queue {
     use std::io::{BufRead, BufReader, Read, Write};
@@ -191,20 +198,22 @@ mod queue {
         }
     }
 
+    pub fn command(endpoint: &str, args: &[&str]) -> std::process::Command {
+        let mut command = super::cli();
+        command
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("AWS_ENDPOINT_URL", endpoint)
+            .env("AWS_ENDPOINT_URL_SQS", endpoint)
+            .args(["--queue-url", &format!("{endpoint}/queue")])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        command
+    }
+
     pub fn spawn(endpoint: &str, args: &[&str]) -> Running {
-        Running(
-            super::cli()
-                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-                .env("AWS_ENDPOINT_URL", endpoint)
-                .env("AWS_ENDPOINT_URL_SQS", endpoint)
-                .args(["--queue-url", &format!("{endpoint}/queue")])
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .process_group(0)
-                .spawn()
-                .unwrap(),
-        )
+        Running(command(endpoint, args).spawn().unwrap())
     }
 
     pub fn signal(signal: &str, target: &str) {
@@ -360,6 +369,62 @@ fn cli_stops_when_standard_output_is_closed() {
         "{stderr}"
     );
     assert!(listener.accept().is_err(), "a request followed the failure");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_keeps_handling_messages_when_standard_error_is_closed() {
+    use queue::{mock_queue, request, respond, signal, spawn, wait_for_exit};
+    use std::io::Read;
+
+    let (listener, endpoint) = mock_queue();
+    let mut child = spawn(
+        &endpoint,
+        &["--command", "sh", "-c", "echo $SQS_MESSAGE_ID; exit 1"],
+    );
+    let (receive, _, _) = request(&listener);
+    drop(child.0.stderr.take());
+    respond(
+        receive,
+        r#"{"Messages":[{"MessageId":"a","ReceiptHandle":"a","Body":"a"},{"MessageId":"b","ReceiptHandle":"b","Body":"b"}]}"#,
+    );
+    let (_pending, headers, _) = request(&listener);
+    assert!(headers
+        .to_ascii_lowercase()
+        .contains("x-amz-target: amazonsqs.receivemessage"));
+    signal("-TERM", &child.0.id().to_string());
+    assert_eq!(wait_for_exit(&mut child).code(), Some(0));
+    let mut stdout = String::new();
+    let mut pipe = child.0.stdout.take().unwrap();
+    pipe.read_to_string(&mut stdout).unwrap();
+    assert_eq!(stdout, "a\nb\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_exits_1_when_standard_output_and_error_are_closed() {
+    use queue::{command, mock_queue, request, respond, wait_for_exit, Running};
+    use std::net::Shutdown;
+    use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+    let (listener, endpoint) = mock_queue();
+    // Shutting the socket down closes it even if a concurrent test has just
+    // forked and still holds a copy of the descriptor.
+    let (output, reader) = UnixStream::pair().unwrap();
+    reader.shutdown(Shutdown::Both).unwrap();
+    let mut child = Running(
+        command(&endpoint, &[])
+            .stdout(OwnedFd::from(output.try_clone().unwrap()))
+            .stderr(OwnedFd::from(output))
+            .spawn()
+            .unwrap(),
+    );
+    let (receive, _, _) = request(&listener);
+    respond(
+        receive,
+        r#"{"Messages":[{"MessageId":"a","ReceiptHandle":"a","Body":"a"}]}"#,
+    );
+    assert_eq!(wait_for_exit(&mut child).code(), Some(1));
 }
 
 #[cfg(unix)]

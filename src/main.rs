@@ -69,6 +69,14 @@ struct Args {
     profile: Option<String>,
 }
 
+/// Writes a diagnostic line to standard error. Unlike `eprintln!`, it does not
+/// panic when standard error is closed.
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 fn json_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -254,6 +262,9 @@ impl Sink {
             }
         }
         Ok(match &args.command {
+            Some(command) if command.first().is_some_and(String::is_empty) => {
+                return Err("command must not be empty".into());
+            }
             Some(command) => Self::Command(command.clone()),
             None => Self::Stdout,
         })
@@ -300,7 +311,7 @@ async fn main() -> ExitCode {
         args.max_interval_secs,
         args.multiplier,
     ) else {
-        eprintln!("error: need 0 < min-interval-secs <= max-interval-secs and multiplier >= 1.0");
+        report!("error: need 0 < min-interval-secs <= max-interval-secs and multiplier >= 1.0");
         return ExitCode::from(2);
     };
 
@@ -312,7 +323,7 @@ async fn main() -> ExitCode {
     config.max_messages = args.max_messages;
     config.jitter = !args.no_jitter;
     config.on_error = Some(Arc::new(|error| {
-        eprintln!("sqs-poller: {}", describe_error(&error))
+        report!("sqs-poller: {}", describe_error(&error))
     }));
 
     let options = match args.visibility_timeout_seconds {
@@ -320,20 +331,20 @@ async fn main() -> ExitCode {
         None => RunOptions::new(),
     };
     if let Err(error) = config.validate().and_then(|()| options.validate()) {
-        eprintln!("error: {error}");
+        report!("error: {error}");
         return ExitCode::from(2);
     }
     let sink = match Sink::from_args(&args) {
         Ok(sink) => Arc::new(sink),
         Err(error) => {
-            eprintln!("error: {error}");
+            report!("error: {error}");
             return ExitCode::from(2);
         }
     };
 
     let shutdown = CancellationToken::new();
     if let Err(error) = install_shutdown_signal(shutdown.clone()) {
-        eprintln!("error: could not listen for shutdown signals: {error}");
+        report!("error: could not listen for shutdown signals: {error}");
         return ExitCode::FAILURE;
     }
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
@@ -376,17 +387,17 @@ async fn main() -> ExitCode {
     {
         Ok(stats) => stats,
         Err(error) => {
-            eprintln!("error: {error}");
+            report!("error: {error}");
             return ExitCode::from(2);
         }
     };
 
-    eprintln!(
+    report!(
         "sqs-poller: stopped. received {}, deleted {}, failed {}, empty polls {}, receive errors {}",
         stats.received, stats.deleted, stats.failed, stats.empty_polls, stats.receive_errors
     );
     if output_closed.is_cancelled() {
-        eprintln!("error: standard output is closed");
+        report!("error: standard output is closed");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
